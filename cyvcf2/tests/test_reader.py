@@ -113,6 +113,25 @@ def test_ibd():
     arr = res[('101976-101976', '100920-100920')]
     assert len(arr) > 0
 
+def test_ibd_sample_pair_order(tmp_path):
+    path = tmp_path / "pairs.vcf"
+    path.write_text(
+        '##fileformat=VCFv4.2\n'
+        '##contig=<ID=1>\n'
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tz\ta\tm\n'
+        '1\t1\t.\tA\tC\t.\tPASS\t.\tGT\t0/0\t0/0\t1/1\n'
+        '1\t2\t.\tA\tC\t.\tPASS\t.\tGT\t0/0\t0/0\t1/1\n'
+        '1\t3\t.\tA\tC\t.\tPASS\t.\tGT\t0/0\t1/1\t1/1\n'
+    )
+    with VCF(path, gts012=True) as vcf:
+        bins = vcf.ibd()
+    assert list(bins) == [('z', 'a'), ('z', 'm'), ('a', 'm')]
+    # Only z and a share a run of length two before they differ.
+    assert bins['z', 'a'].tolist() == [0, 1] + [0] * 14
+    assert bins['z', 'm'].tolist() == [3] + [0] * 15
+    assert bins['a', 'm'].tolist() == [2] + [0] * 15
+
 def test_relatedness():
     vcf = VCF(VCF_PATH, gts012=True)
     with warnings.catch_warnings(record=True) as w:

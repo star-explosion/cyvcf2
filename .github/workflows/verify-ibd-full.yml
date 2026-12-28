@@ -1,0 +1,143 @@
+name: Verify IBD histograms and time full-file reads
+on:
+  push:
+    branches: ['verify/ibd-full-read-835c20a']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 835c20a7e44c4f3e194328555603a3144466920e
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          cp current/cyvcf2/tests/test.vcf.gz fixture.vcf.gz
+          grep -m1 'model name' /proc/cpuinfo
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build baseline and candidate
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+            )
+          done
+      - name: Check against vectorized reference and time full reads
+        run: |
+          cat > trial.py <<'PY'
+          import sys, time, statistics, itertools, json, platform
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+
+          tag, action = sys.argv[1:]
+          assert Path(mod.__file__).resolve().is_relative_to(Path(tag).resolve())
+          path = "fixture.vcf.gz"
+          with VCF(path) as f:
+              names = f.samples
+          assert len(names) == 189
+          def options(k):
+              chosen = names[::max(1, len(names)//k)][:k]
+              return dict(gts012=True, samples=chosen[::-1] if k<189 else None)
+
+          def reference(opts, limit):
+              with VCF(path, **opts) as f:
+                  ids = f.samples
+                  assert ids == (opts["samples"][::-1] if opts["samples"] else names)
+                  x, y = np.triu_indices(len(ids), 1)
+                  row = np.arange(len(x))
+                  bins = np.zeros((len(x), 16), dtype=np.int32)
+                  run = np.zeros(len(x), dtype=np.int32)
+                  for site, v in enumerate(f):
+                      if site==limit:
+                          break
+                      gt = v.gt_types
+                      a, b = gt[x], gt[y]
+                      mask = (a!=3) & (b!=3)
+                      centered = gt.astype(np.float32) - np.float32(2 * v.aaf)
+                      prod = centered[x] * centered[y]
+                      cut = mask & (a!=b) & (prod < -0.8)
+                      idx = np.floor(np.log2(np.maximum(1, run[cut]))).astype(int)
+                      bins[row[cut], idx] += 1
+                      run[cut] = 0
+                      run += mask & ((a==b) | (prod>0))
+                  tail = [(v.CHROM,v.POS) for v in f]
+              return list(itertools.combinations(ids,2)), bins, tail
+
+          if action=="verify":
+              print("ENV",tag,platform.python_version(),np.__version__,mod.__file__)
+              n=0
+              for k in (1,2,4,9,20,48,95,189):
+                  for lazy, strict, limit in [(False,False,-1),(True,True,17),(True,False,0),(False,True,114)]:
+                      opts = dict(options(k), strict_gt=strict, lazy=lazy)
+                      pairs, expected, tail = reference(opts,limit)
+                      with VCF(path, **opts) as g:
+                          obs = g.ibd(nmax=limit)
+                          assert list(obs)==pairs and [(v.CHROM,v.POS) for v in g]==tail
+                      if pairs:
+                          values = np.stack(list(obs.values()))
+                          assert values.dtype==np.int32
+                          np.testing.assert_array_equal(values,expected)
+                      n+=len(pairs)
+                  print("MATCH",tag,k,len(pairs),int(expected.sum()))
+              print("CHECKED",tag,32,n,n*16)
+          else:
+              times=[]
+              for k,reps in [(2,16),(12,8),(48,3),(189,1)]:
+                  opts=options(k)
+                  def once():
+                      with VCF(path, **opts) as f:
+                          return f.ibd()
+                  once()
+                  start=time.perf_counter_ns()
+                  for _ in range(reps):
+                      once()
+                  times.append((time.perf_counter_ns()-start)/reps/1e6)
+              print(json.dumps(times))
+          PY
+          for tag in original current; do
+            "$tag-env/bin/python" trial.py "$tag" verify
+          done
+          python - <<'PY'
+          import subprocess,json,statistics
+          times={"original":[],"current":[]}
+          for i in range(13):
+              for tag in list(times)[::(-1 if i%2 else 1)]:
+                  cmd=[tag+"-env/bin/python","trial.py",tag,"timing"]
+                  result=json.loads(subprocess.check_output(cmd,text=True))
+                  if i: times[tag].append(result)
+          for idx,k in enumerate((2,12,48,189)):
+              a,b=[[r[idx] for r in rows] for rows in times.values()]
+              x,y=map(statistics.median,[a,b])
+              print('SAMPLES',k,a,b)
+              print('FULL_FILE',k,x,y,'ratio',x/y,'win',sum(i>j for i,j in zip(a,b)),'of',len(a))
+          PY

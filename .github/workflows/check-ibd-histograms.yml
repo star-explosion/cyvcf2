@@ -1,0 +1,118 @@
+name: Check all IBD histogram columns and missing calls in VCF and BCF
+on:
+  push:
+    branches: ['verify/ibd-missing-histograms-835c20a']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 835c20a7e44c4f3e194328555603a3144466920e
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Check sources and build dependencies
+        run: |
+          set -euo pipefail
+          test "$(git -C current rev-parse HEAD)" = 835c20a7e44c4f3e194328555603a3144466920e
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          test "$(git -C current diff --name-only HEAD^ HEAD)" = "$(printf 'cyvcf2/cyvcf2.pyx\ncyvcf2/tests/test_reader.py')"
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build both versions with the same htslib
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -m pytest -q cyvcf2/tests/test_reader.py -k ibd
+            )
+          done
+      - name: Generate known runs and check both readers against fixed counts
+        run: |
+          cat > check.py <<'PY'
+          import itertools, sys, platform, json
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF,Writer
+          tag=sys.argv[1]
+          assert Path(sys.prefix).resolve()==Path(tag+'-env').resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()),mod.__file__
+          print('ENV',tag,platform.python_version(),np.__version__,mod.__file__)
+          names=('z','a','m')
+          pairs=list(itertools.combinations(names,2))
+          if tag=='original':
+              pos=0
+              with open('hist.vcf','w') as f:
+                  f.write('##fileformat=VCFv4.2\n##contig=<ID=1,length=100000>\n')
+                  f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+                  f.write('#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tz\ta\tm\n')
+                  for (left,right),runs in [((0,1),[1<<k for k in range(16)]),((0,2),[3,3]),((1,2),[7,7,7])]:
+                      def emit(a,b):
+                          global pos
+                          pos+=1
+                          calls=['./.']*3
+                          calls[left],calls[right]=a,b
+                          f.write(f'1\t{pos}\t.\tA\tC\t.\tPASS\t.\tGT\t'+'\t'.join(calls)+'\n')
+                      for length in runs:
+                          emit('0/0','0/0')
+                          emit('./.','0/0')
+                          emit('0|0','.|.')
+                          emit('./.','./.')
+                          for _ in range(length-1):
+                              emit('0|0','0/0')
+                          emit('.|0','0/.')
+                          emit('0/0','1|1')
+              print('SYNTHETIC sites',pos)
+              with VCF('hist.vcf') as v:
+                  w=Writer('hist.bcf',v,mode='wb')
+                  for rec in v:w.write_record(rec)
+                  w.close()
+          report=[]
+          for path,strict,lazy in itertools.product(['hist.vcf','hist.bcf'],[True,False],[True,False]):
+              expected={pairs[0]:[1]*16,pairs[1]:[0]*16,pairs[2]:[0]*16}
+              if not strict:
+                  expected[pairs[0]][0]=0
+                  expected[pairs[0]][1]=2
+              expected[pairs[1]][1 if strict else 2]=2
+              expected[pairs[2]][2 if strict else 3]=3
+              for subset in [None,['m','z']]:
+                  with VCF(path,gts012=True,strict_gt=strict,lazy=lazy) as v:
+                      if subset:v.set_samples(subset)
+                      keys=[('z','m')] if subset else pairs
+                      actual=v.ibd()
+                      assert list(actual)==keys,list(actual)
+                      for key in keys:
+                          result=actual[key]
+                          assert result.dtype==np.int32 and result.shape==(16,)
+                          assert result.tolist()==expected[key],(path,strict,lazy,subset,key,result,expected[key])
+                          report.append((path,strict,lazy,subset,key,result.tolist()))
+                      assert next(v,None) is None
+                  print('MATCH',tag,path,strict,lazy,subset,[(k,actual[k].tolist())for k in keys])
+          assert len(report)==32
+          Path(tag+'.json').write_text(json.dumps(report))
+          PY
+          for tag in original current; do
+            "$tag-env/bin/python" -u check.py "$tag"
+          done
+          cmp original.json current.json
+          echo 'MATCH 16 configurations per version, 32 histograms per version, all 16 columns checked.'

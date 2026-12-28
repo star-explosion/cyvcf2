@@ -1,5 +1,0 @@
-cython>=3
-coloredlogs
-click
-setuptools
-numpy>=2.0.0

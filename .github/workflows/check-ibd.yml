@@ -1,0 +1,108 @@
+name: Check IBD sample indexing
+on:
+  push:
+    branches: ['verify/ibd-indices-835c20a']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 835c20a7e44c4f3e194328555603a3144466920e
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          cp current/cyvcf2/tests/test.vcf.gz fixture.vcf.gz
+          grep -m1 'model name' /proc/cpuinfo
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build and run both suites including the added test
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+              python -m pytest -q
+            )
+          done
+      - name: Compare every pair and time the fixture
+        run: |
+          cat > trial.py <<'PY'
+          import sys, numpy as np, time, json, itertools
+          from cyvcf2 import VCF
+          import cyvcf2.cyvcf2 as ext
+          tag, trial = sys.argv[1:]
+          assert tag in ext.__file__, ext.__file__
+          path = 'fixture.vcf.gz'
+          with VCF(path) as f:
+              samples = f.samples
+              sites = sum(1 for _ in f)
+          if trial == '0':
+              print('INPUT',tag,len(samples),sites)
+          assert len(samples) >= 12 and sites > 10
+          cases = [(12,-1),(len(samples),1),(len(samples),min(sites,100))]
+          if trial == '0':
+              cases += [(1,-1),(2,0),(2,1),(5,7),(len(samples),0),(len(samples),-1)]
+          times = []
+          for i,(ns,limit) in enumerate(cases):
+              select = samples[:ns] if ns < len(samples) else None
+              with VCF(path,gts012=True,samples=select,strict_gt=(i==6),lazy=(i==6)) as f:
+                  assert f.samples == samples[:ns]
+                  start = time.perf_counter_ns()
+                  result = f.ibd(nmax=limit)
+                  elapsed = (time.perf_counter_ns()-start)/1e6
+                  nxt = next(f,None)
+                  pos = -1 if nxt is None else nxt.POS
+              assert list(result) == list(itertools.combinations(samples[:ns],2))
+              assert all(v.dtype == np.int32 and v.shape==(16,) for v in result.values())
+              matrix = np.stack(list(result.values())) if result else np.empty((0,16),np.int32)
+              if tag == 'original':
+                  np.savez(str(i),matrix=matrix,pos=pos)
+              else:
+                  with np.load(str(i)+'.npz') as base:
+                      assert np.array_equal(matrix,base['matrix']) and base['pos']==pos
+                  if trial == '0':
+                      print('MATCH',ns,limit,len(result),int(matrix.sum()),pos)
+              del result
+              times.append(elapsed)
+          print(json.dumps(times[:3]))
+          PY
+          current-env/bin/python - <<'PY'
+          import sys, subprocess, json, statistics
+          rounds = 7 if sys.version_info.minor==12 else 1
+          times = {'original':[],'current':[]}
+          for i in range(rounds+1):
+              for label in (list(times) if i%2==0 else list(reversed(times))):
+                  lines = subprocess.check_output([label+'-env/bin/python','trial.py',label,str(i)], text=True).splitlines()
+                  for line in lines[:-1]: print(line,flush=True)
+                  if i: times[label].append(json.loads(lines[-1]))
+          for k in range(3):
+              a,b = [statistics.median(r[k] for r in trials) for trials in times.values()]
+              print('RESULT',k,rounds,round(a,5),round(b,5),round(a/b,2))
+          PY

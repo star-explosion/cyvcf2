@@ -1,0 +1,218 @@
+name: Compare UCRT64 test outcomes and VCF.ibd histograms on Windows
+on:
+  push:
+    branches: ['verify/ibd-windows-ucrt-c2d72d2']
+permissions:
+  contents: read
+jobs:
+  windows:
+    name: Compare baseline and candidate under UCRT64
+    runs-on: windows-2022
+    timeout-minutes: 38
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - name: "Setup MSYS2"
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
+        with:
+          msystem: UCRT64
+          cache: false
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-libdeflate
+            mingw-w64-ucrt-x86_64-xz
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-tools-git
+            mingw-w64-ucrt-x86_64-python-pkgconfig
+            mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-pip
+            make
+            automake
+            autoconf
+            git
+
+      - name: Verify target revisions and build the bundled HTSlib
+        run: |
+          set -eo pipefail
+          test "$MSYSTEM" = UCRT64
+          python -VV
+          gcc --version
+          git -C current rev-parse HEAD HEAD^
+          test "$(git -C current rev-parse HEAD)" = c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          git -C current show HEAD^:cyvcf2/tests/test_reader.py > original/cyvcf2/tests/test_reader.py
+          git -C original diff --exit-code HEAD^ -- cyvcf2/cyvcf2.pyx cyvcf2/tests/test_reader.py
+          cp current/cyvcf2/tests/test.vcf.gz fixture.vcf.gz
+          cd current/htslib
+          autoreconf -i
+          ./configure --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+          make -j 3
+          make install
+      - name: Build the unmodified parent and candidate in separate environments
+        run: |
+          set -eo pipefail
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              . "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install --upgrade pip
+              python -m pip install pytest pytest-cov
+              python -m pip install -e .
+              python -m pip check
+              python -c 'import sys,numpy,cyvcf2.cyvcf2 as m; print("RUNTIME",sys.version.split()[0],numpy.__version__,m.__file__)'
+            )
+          done
+      - name: Run the upstream coverage command on each checkout and record all test outcomes
+        run: |
+          set -eo pipefail
+          for tag in original current; do
+            (
+              . "$tag-env/bin/activate"
+              cd "$tag"
+              echo "SUITE $tag"
+              code=0
+              python -m pytest --cov cyvcf2 --cov-report term-missing --tb=short --junitxml="../$tag.xml" || code=$?
+              echo "STATUS $tag $code"
+              echo "$code" > "../$tag.status"
+              test "$code" -le 1
+            )
+          done
+      - name: Check the revised test and compare every bin and sample pair with the reference
+        run: |
+          set -eo pipefail
+          cat > trial.py <<'PY'
+          import sys, time, statistics, itertools, json, platform
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+
+          tag, action = sys.argv[1:]
+          assert Path(sys.prefix).resolve() == Path(tag+"-env").resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), mod.__file__
+          path = "fixture.vcf.gz"
+          with VCF(path) as f:
+              names = f.samples
+          assert len(names) == 189
+          def options(k):
+              chosen = names[::max(1, len(names)//k)][:k]
+              return dict(gts012=True, samples=chosen[::-1] if k<189 else None)
+
+          def reference(opts, limit):
+              with VCF(path, **opts) as f:
+                  ids = f.samples
+                  if "samples" in opts: assert ids == (opts["samples"][::-1] if opts["samples"] else names), (ids[:5], opts["samples"][:5] if opts["samples"] else None)
+                  x, y = np.triu_indices(len(ids), 1)
+                  row = np.arange(len(x))
+                  bins = np.zeros((len(x), 16), dtype=np.int32)
+                  run = np.zeros(len(x), dtype=np.int32)
+                  for site, v in enumerate(f):
+                      if site==limit:
+                          break
+                      gt = v.gt_types
+                      a, b = gt[x], gt[y]
+                      mask = (a!=3) & (b!=3)
+                      centered = gt.astype(np.float32) - np.float32(2 * v.aaf)
+                      prod = centered[x] * centered[y]
+                      cut = mask & (a!=b) & (prod < -0.8)
+                      idx = np.floor(np.log2(np.maximum(1, run[cut]))).astype(int)
+                      bins[row[cut], idx] += 1
+                      run[cut] = 0
+                      run += mask & ((a==b) | (prod>0))
+                  tail = [(v.CHROM,v.POS) for v in f]
+              return list(itertools.combinations(ids,2)), bins, tail
+
+          if action=="verify":
+              print("ENV",tag,platform.python_version(),np.__version__,mod.__file__)
+              n=0
+              for k in (1,2,4,9,12,20,48,95,189):
+                  for lazy, strict, limit in [(False,False,-1),(True,True,17),(True,False,0),(False,True,114),(False,False,1),(False,False,10)]:
+                      opts = dict(options(k), strict_gt=strict, lazy=lazy)
+                      pairs, expected, tail = reference(opts,limit)
+                      with VCF(path, **opts) as g:
+                          obs = g.ibd(nmax=limit)
+                          assert list(obs)==pairs and [(v.CHROM,v.POS) for v in g]==tail
+                      if pairs:
+                          values = np.stack(list(obs.values()))
+                          assert values.dtype==np.int32
+                          np.testing.assert_array_equal(values,expected)
+                      n+=len(pairs)
+                  print("MATCH",tag,k,len(pairs),int(expected.sum()))
+              print("CHECKED",tag,54,n,n*16)
+              for filename in ['test.snpeff.bcf','multi-contig.bcf']:
+                  path=str(Path('current/cyvcf2/tests')/filename)
+                  with VCF(path,gts012=True)as reader:
+                      n_samples=len(reader.samples)
+                      nsites=sum(1 for v in reader)
+                  print('BCF',tag,filename,n_samples,nsites)
+                  if n_samples>=2:
+                      for limit in (0,1,-1):
+                          opts={'gts012':True}
+                          pairs,expected,tail=reference(opts,limit)
+                          with VCF(path,**opts)as f:
+                              out=f.ibd(nmax=limit)
+                              assert list(out)==pairs and [(z.CHROM,z.POS) for z in f]==tail
+                              actual=np.stack(list(out.values()))
+                              assert actual.dtype==np.int32
+                              np.testing.assert_array_equal(expected,actual)
+                          print('BINARY',tag,filename,limit,actual.size,int(actual.sum()))
+          PY
+          cp current/cyvcf2/tests/test_reader.py original/cyvcf2/tests/test_reader.py
+          for tag in original current; do
+            (
+              . "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pytest -q cyvcf2/tests/test_reader.py::test_ibd
+            )
+            "$tag-env/bin/python" trial.py "$tag" verify
+          done
+          cmp current/cyvcf2/tests/test.vcf.gz original/cyvcf2/tests/test.vcf.gz
+          git -C current diff --exit-code HEAD -- cyvcf2/cyvcf2.pyx cyvcf2/tests/test_reader.py
+          git -C original diff --exit-code HEAD^ -- cyvcf2/cyvcf2.pyx
+      - name: Require the same full suite results and a passing IBD test on both builds
+        run: |
+          set -eo pipefail
+          python - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import xml.etree.ElementTree as et
+          results = []
+          for tag in ("original", "current"):
+              cases = et.parse(tag + ".xml").findall(".//testcase")
+              outcome = {}
+              for test in cases:
+                  identity = (test.get("classname"),test.get("name"))
+                  assert identity not in outcome
+                  state = next((kind for kind in ("error","failure","skipped") if test.find(kind) is not None), "passed")
+                  outcome[identity] = state
+              assert len(outcome)>=145
+              assert [value for (_,name),value in outcome.items() if name=="test_ibd"]==["passed"]
+              failures=[key for key,state in outcome.items() if state in ("failure","error")]
+              assert int(Path(tag+".status").read_text()) == bool(failures)
+              print("SUMMARY",tag,Counter(outcome.values()),failures)
+              if failures:
+                  print("::warning::"+tag+" has failing tests. See the full suite results above.")
+              results.append(outcome)
+          assert results[0]==results[1]
+          print("PARITY",len(results[0]),"test outcomes compared, including failures and skips")
+          PY

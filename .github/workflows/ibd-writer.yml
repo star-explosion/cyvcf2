@@ -1,0 +1,213 @@
+name: Check IBD on selected samples with Writer initialization changes
+on:
+  push:
+    branches: ['verify/ibd-writer-835c20a']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 835c20a7e44c4f3e194328555603a3144466920e
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD)" = 835c20a7e44c4f3e194328555603a3144466920e
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          set -euo pipefail
+          git -C current fetch --no-tags --depth=2 https://github.com/brentp/cyvcf2.git refs/pull/365/head
+          test "$(git -C current rev-parse FETCH_HEAD)" = 5f73d7ddfde8ee9401b1a6afe0d22e883af69f3c
+          test "$(git -C current rev-parse FETCH_HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          files=$(printf '%s\n' cyvcf2/cyvcf2.pyx cyvcf2/tests/test_reader.py)
+          for rev in HEAD FETCH_HEAD; do
+            test "$(git -C current diff --name-only 576362004e8f78ebc2083206cfc73c53a7076e9c "$rev")" = "$files"
+          done
+          git -C current diff 576362004e8f78ebc2083206cfc73c53a7076e9c HEAD > ibd.diff
+          git -C current diff 576362004e8f78ebc2083206cfc73c53a7076e9c FETCH_HEAD > writer.diff
+          cp -a current original
+          git -C original restore --source=FETCH_HEAD --staged --worktree cyvcf2/cyvcf2.pyx cyvcf2/tests/test_reader.py
+          git -C original diff --exit-code --cached FETCH_HEAD
+          git -C original apply --index ../ibd.diff
+          git -C current apply --index ../writer.diff
+          git -C current diff --cached --check
+          git -C original diff --cached --check
+          a=$(git -C current write-tree)
+          b=$(git -C original write-tree)
+          echo "ORDER trees $a $b"
+          test "$a" = "$b"
+          git -C original restore --source=FETCH_HEAD --staged --worktree cyvcf2/cyvcf2.pyx
+          git -C original diff --exit-code
+          git -C current diff --exit-code
+          git -C original diff --cached --exit-code FETCH_HEAD -- cyvcf2/cyvcf2.pyx
+          cmp current/cyvcf2/tests/test_reader.py original/cyvcf2/tests/test_reader.py
+          git -C current diff --cached FETCH_HEAD --stat
+          cp current/cyvcf2/tests/test.vcf.gz fixture.vcf.gz
+          grep -m1 'model name' /proc/cpuinfo
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build baseline and candidate
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+              python -m pytest -q
+            )
+          done
+      - name: Verify header order and every bin from the raw VCF text without using cyvcf2 as a reference
+        run: |
+          set -euo pipefail
+          cat > independent.py <<'PY'
+          import gzip,sys,random,warnings,itertools
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+          tag=sys.argv[1]
+          assert Path(sys.prefix).resolve()==Path(tag+'-env').resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          print('ENV',tag,sys.version.split()[0],np.__version__,mod.__file__)
+          path='fixture.vcf.gz'
+          with gzip.open(path,'rt',encoding='utf-8') as f:
+              fields=next(x for x in f if x.startswith('#CHROM')).rstrip('\r\n').split('\t')
+              ids=fields[9:]
+              rows=[line.rstrip('\r\n').split('\t')for line in f if line.strip()]
+          assert len(ids)==len(set(ids))==189 and len(rows)==115
+          assert all(len(row)==len(fields) for row in rows)
+          positions=[(row[0],int(row[1]))for row in rows]
+          def classify(gt,strict):
+              alleles=gt.replace('|','/').split('/')
+              assert len(alleles) in (1,2)
+              if '.' in alleles:
+                  if strict or len(set(alleles))==1:return 3
+                  return 0 if '0' in alleles else 1
+              if len(set(alleles))>1:return 1
+              return 0 if alleles[0]=='0' else 2
+          calls=[]
+          for row in rows:
+              idx=row[8].split(':').index('GT')
+              calls.append([entry.split(':')[idx] for entry in row[9:]])
+          def expected(request,strict,limit):
+              use=set(request)
+              cols=[i for i,name in enumerate(ids)if name in use]
+              names=[ids[i]for i in cols]
+              a,b=np.triu_indices(len(cols),1)
+              counts=np.zeros((len(a),16),dtype=np.int32)
+              lengths=np.zeros(len(a),dtype=np.int32)
+              for row in (calls if limit<0 else calls[:limit]):
+                  gt=np.array([classify(row[i],strict)for i in cols],dtype=np.int32)
+                  known=gt[gt!=3]
+                  mean=np.float32(known.sum()/len(known)) if len(known)else np.float32(0)
+                  left,right=gt[a],gt[b]
+                  valid=(left!=3)&(right!=3)
+                  shifted=gt.astype(np.float32)-mean
+                  product=shifted[a]*shifted[b]
+                  stop=valid&(left!=right)&(product.astype(np.float64)<-0.8)
+                  bins=np.searchsorted(1<<np.arange(1,16),lengths[stop],side='right')
+                  counts[np.flatnonzero(stop),bins]+=1
+                  lengths[stop]=0
+                  lengths+=valid&((left==right)|(product>0))
+              return names,list(itertools.combinations(names,2)),counts
+          cases=[('all',ids,None),('first_last',[ids[-1],ids[0]],[ids[-1],ids[0]]),('every7',ids[1::7],ids[1::7][::-1])]
+          choose=random.Random(1173).sample(ids,53)
+          cases.append(('random',choose,choose))
+          cases.append(('exclude',choose,'^'+','.join(x for x in ids if x not in choose)))
+          cases.append(('unknown',choose,choose+['no_such_test_sample_123']))
+          cases.append(('single',[ids[91]],[ids[91]]))
+          calls_tested=0
+          checked=0
+          nonzero=0
+          for label,requested,selector in cases:
+              entry=0
+              for limit,strict,lazy,threads in [(-1,False,False,1),(31,True,True,2),(0,True,False,2),(114,False,True,1)]:
+                  names,keys,want=expected(requested,strict,limit)
+                  for manual in (False,True):
+                      with warnings.catch_warnings(record=True)as ws:
+                          warnings.simplefilter('always')
+                          with VCF(path,gts012=True,strict_gt=strict,lazy=lazy,threads=threads,samples=None if manual else selector)as f:
+                              if manual:f.set_samples(selector)
+                              assert names==f.samples,(label,manual,len(names),len(f.samples))
+                              got=f.ibd(nmax=limit)
+                              tail=[(v.CHROM,v.POS)for v in f]
+                          assert (label=='unknown')==any('not all requested samples' in str(w.message) for w in ws)
+                      assert list(got)==keys
+                      assert tail==([] if limit<0 else positions[limit+1:])
+                      if keys:
+                          values=np.stack(list(got.values()))
+                          assert values.dtype==np.int32
+                          np.testing.assert_array_equal(values,want)
+                      calls_tested+=1
+                      checked+=want.size
+                      nonzero+=np.count_nonzero(want)
+                      entry+=want.size
+              print('CASE',tag,label,len(requested),8,entry)
+          assert calls_tested==56 and nonzero>0
+          print('MATCH',tag,len(ids),len(rows),calls_tested,checked,nonzero)
+
+          # Recreate the fixture with only GT and the required metadata.
+          from cyvcf2 import Writer
+          template=Path(tag+'-template.vcf')
+          with template.open('w') as out:
+              print('##fileformat=VCFv4.2',file=out)
+              for chrom in dict.fromkeys(r[0] for r in rows):
+                  print('##contig=<ID='+chrom+'>',file=out)
+              print('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',file=out)
+              print(*fields,sep='\t',file=out)
+              for row,gt in zip(rows,calls):
+                  print(*row[:5],'.','PASS','.','GT',*gt,sep='\t',file=out)
+          num=values_checked=writes=0
+          for label,req,selector in cases[:4]:
+              names,keys,want=expected(req,False,-1)
+              for fmt in ['vcf','bcf']:
+                  output=Path(tag+'-'+label+'.'+fmt)
+                  with VCF(str(template),samples=selector) as src:
+                      assert names==src.samples
+                      with Writer(str(output),src) as w:
+                          assert w.samples==names
+                          n=0
+                          for rec in src:
+                              copy=w.variant_from_string(str(rec).rstrip('\n'))
+                              assert copy.gt_types.tolist()==rec.gt_types.tolist()
+                              assert w.write_record(copy)==0
+                              n+=1
+                          assert n==len(rows)
+                          writes+=n
+                  with VCF(str(output),gts012=True) as v:
+                      assert v.samples==names
+                      got=v.ibd(nmax=-1)
+                      assert list(got)==keys
+                      values=np.stack(list(got.values()))
+                      assert values.dtype==np.int32
+                      np.testing.assert_array_equal(values,want)
+                      values_checked+=values.size
+                      num+=1
+                  print('REOPEN',tag,label,fmt,len(names),n,len(keys))
+          assert num==8 and writes==920
+          print('WRITER_MATCH',tag,num,writes,values_checked)
+          PY
+          for tag in original current; do
+            "$tag-env/bin/python" -u independent.py "$tag"
+          done

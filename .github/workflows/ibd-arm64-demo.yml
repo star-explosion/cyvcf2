@@ -1,0 +1,193 @@
+name: Check Linux arm64 VCF.ibd with raw genotypes at all 10200 sites in the OutcrossSeq demo
+on:
+  push:
+    branches: ['verify/ibd-arm64-demo-835c20a']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 835c20a7e44c4f3e194328555603a3144466920e
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check public demonstration files and preserve record bytes
+        run: |
+          set -euo pipefail
+          host=https://raw.githubusercontent.com
+          curl -fsSL --retry 3 "$host/xhhuanglab/OutcrossSeq/214c5b7aab056fece99b6ebe02b55c77bbfdc9bd/Diploid-Outcrossing/demo_diploid.vcf" -o demo_diploid.vcf
+          test "$(stat -c %s demo_diploid.vcf)" = 15584016
+          python -u - <<'PY'
+          from pathlib import Path
+          import gzip,re
+          raw=Path('demo_diploid.vcf').read_bytes()
+          assert raw.startswith(b'#CHROM\t')
+          rows=raw.splitlines()[1:]
+          contigs=set()
+          formats=set()
+          for line in rows:
+              fields=line.split(b'\t')
+              assert len(fields)==71
+              contigs.add(fields[0])
+              formats.add(fields[8])
+          assert all(re.fullmatch(rb'[a-zA-Z0-9_.:+-]+',k) for k in contigs)
+          assert all(b'GT' in k.split(b':') for k in formats)
+          header=(b'##fileformat=VCFv4.2\n'+b''.join(b'##contig=<ID='+c+b'>\n'for c in sorted(contigs))
+                  +b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+          Path('demo.vcf').write_bytes(header+raw)
+          assert Path('demo.vcf').read_bytes()[len(header):]==raw
+          print('DEMO',len(rows),'sites',len(contigs),'contigs',len(formats),'FORMAT layouts; 62 samples; only VCF metadata prepended')
+          assert len(rows)==10200
+          PY
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          test "$(git -C current rev-parse HEAD)" = 835c20a7e44c4f3e194328555603a3144466920e
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          test "$(uname -m)" = aarch64
+          uname -m
+          lscpu | head -n 22
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build baseline and candidate
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+            )
+          done
+      - name: Check every count from the raw genotypes, and time full file reads in fresh processes
+        run: |
+          set -euo pipefail
+          cat > oracle.py <<'PY'
+          import itertools,collections,json
+          from pathlib import Path
+          import numpy as np
+          lines=Path('demo_diploid.vcf').read_text().splitlines()
+          ids=lines[0].split('\t')[9:]
+          rows=[line.split('\t') for line in lines[1:]]
+          assert len(ids)==62 and len(set(ids))==62 and len(rows)==10200
+          Path('labels.json').write_text(json.dumps(ids))
+          def classify(gt,strict):
+              alleles=gt.replace('|','/').split('/')
+              assert len(alleles) in (1,2)
+              if '.' in alleles:
+                  if strict or len(set(alleles))==1:return 3
+                  return 0 if '0' in alleles else 1
+              if len(set(alleles))>1:return 1
+              return 0 if alleles[0]=='0' else 2
+          calls=[]
+          for row in rows:
+              idx=row[8].split(':').index('GT')
+              calls.append([entry.split(':')[idx] for entry in row[9:]])
+          def expected(request,strict,limit):
+              use=set(request)
+              cols=[i for i,name in enumerate(ids)if name in use]
+              names=[ids[i]for i in cols]
+              a,b=np.triu_indices(len(cols),1)
+              counts=np.zeros((len(a),16),dtype=np.int32)
+              lengths=np.zeros(len(a),dtype=np.int32)
+              for row in (calls if limit<0 else calls[:limit]):
+                  gt=np.array([classify(row[i],strict)for i in cols],dtype=np.int32)
+                  known=gt[gt!=3]
+                  mean=np.float32(known.sum()/len(known)) if len(known)else np.float32(0)
+                  left,right=gt[a],gt[b]
+                  valid=(left!=3)&(right!=3)
+                  shifted=gt.astype(np.float32)-mean
+                  product=shifted[a]*shifted[b]
+                  stop=valid&(left!=right)&(product.astype(np.float64)<-0.8)
+                  bins=np.searchsorted(1<<np.arange(1,16),lengths[stop],side='right')
+                  counts[np.flatnonzero(stop),bins]+=1
+                  lengths[stop]=0
+                  lengths+=valid&((left==right)|(product>0))
+              return names,list(itertools.combinations(names,2)),counts
+          print('INPUT raw genotype frequencies',collections.Counter(gt for row in calls for gt in row).most_common(20))
+          for n in [4,62]:
+              names,keys,counts=expected(ids[:n],False,-1)
+              assert names==ids[:n]
+              assert counts.shape==(n*(n-1)//2,16) and counts.dtype==np.int32
+              np.save('reference-%d.npy'%n,counts)
+              print('REFERENCE',n,len(rows),len(keys),counts.size,int(counts.sum()))
+          PY
+          original-env/bin/python -u oracle.py
+          cat > trial.py <<'PY'
+          import sys,json,platform,itertools,time
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+          tag,num=sys.argv[1:]
+          n=int(num)
+          assert Path(sys.prefix).resolve()==Path(tag+'-env').resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          ids=json.loads(Path('labels.json').read_text())[:n]
+          opts={'gts012':True}
+          if n!=62:opts['samples']=ids
+          def hwm():
+              return int(next(l for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmHWM:')).split()[1])
+          initial=hwm()
+          start=time.perf_counter_ns()
+          with VCF('demo.vcf', **opts) as f:
+              out=f.ibd()
+          ms=(time.perf_counter_ns()-start)/1e6
+          peak=hwm()
+          assert list(out)==list(itertools.combinations(ids,2))
+          ref=np.load('reference-%d.npy'%n)
+          values=np.stack(list(out.values()))
+          assert values.dtype==np.int32 and all(v.dtype==np.int32 and v.shape==(16,) for v in out.values())
+          np.testing.assert_array_equal(ref,values)
+          assert values.tobytes()==ref.tobytes()
+          print(json.dumps(dict(ms=ms,peak=peak/1024,initial=initial/1024,py=platform.python_version(),np=np.__version__,bins=values.size)))
+          PY
+          python -u - <<'PY'
+          import json,statistics,subprocess
+          for size in [4,62]:
+              groups={'original':[],'current':[]}
+              for i in range(9):
+                  for tag in list(groups)[::(-1 if i%2 else 1)]:
+                      row=json.loads(subprocess.check_output([tag+'-env/bin/python','trial.py',tag,str(size)],text=True))
+                      if not i:print('ENV',size,tag,row)
+                      else:groups[tag].append(row)
+              for key in ['ms','initial','peak']:
+                  a,b=([row[key] for row in rows] for rows in groups.values())
+                  x,y=map(statistics.median,(a,b))
+                  print('SAMPLES',size,key,a,b)
+                  print('RESULT',size,key,round(x,4),round(y,4),round(x/y,3),'lower',sum(i>j for i,j in zip(a,b)),'of 8')
+              print('MATCH',size,'both versions 9 passes each')
+          PY
+      - name: Run the same cyvcf2 tests in both environments
+        if: success()
+        run: |
+          set -euo pipefail
+          cmp current/cyvcf2/tests/test_reader.py original/cyvcf2/tests/test_reader.py
+          for tag in original current; do
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pytest -q --tb=short
+            )
+          done

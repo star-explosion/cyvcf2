@@ -1,0 +1,467 @@
+name: Check VCF.ibd with three distinct pair histograms in the existing fixture
+on:
+  push:
+    branches: ['verify/ibd-existing-fixture-c2d72d2']
+permissions:
+  contents: read
+jobs:
+  full-file:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.12', os: ubuntu-24.04, arch: x86_64}
+          - {python: '3.12', os: ubuntu-24.04-arm, arch: aarch64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check public demonstration files and preserve record bytes
+        run: |
+          set -euo pipefail
+          host=https://raw.githubusercontent.com
+          curl -fsSL --retry 3 "$host/xhhuanglab/OutcrossSeq/214c5b7aab056fece99b6ebe02b55c77bbfdc9bd/Diploid-Outcrossing/demo_diploid.vcf" -o demo_diploid.vcf
+          test "$(stat -c %s demo_diploid.vcf)" = 15584016
+          python -u - <<'PY'
+          from pathlib import Path
+          import gzip,re
+          raw=Path('demo_diploid.vcf').read_bytes()
+          assert raw.startswith(b'#CHROM\t')
+          rows=raw.splitlines()[1:]
+          contigs=set()
+          formats=set()
+          for line in rows:
+              fields=line.split(b'\t')
+              assert len(fields)==71
+              contigs.add(fields[0])
+              formats.add(fields[8])
+          assert all(re.fullmatch(rb'[a-zA-Z0-9_.:+-]+',k) for k in contigs)
+          assert all(b'GT' in k.split(b':') for k in formats)
+          header=(b'##fileformat=VCFv4.2\n'+b''.join(b'##contig=<ID='+c+b'>\n'for c in sorted(contigs))
+                  +b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+          Path('demo.vcf').write_bytes(header+raw)
+          assert Path('demo.vcf').read_bytes()[len(header):]==raw
+          print('DEMO',len(rows),'sites',len(contigs),'contigs',len(formats),'FORMAT layouts; 62 samples; only VCF metadata prepended')
+          assert len(rows)==10200
+          PY
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          test "$(git -C current rev-parse HEAD)" = c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          test "$(uname -m)" = ${{ matrix.arch }}
+          uname -m
+          lscpu | head -n 22
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build baseline and candidate
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+            )
+          done
+      - name: Check every count from the raw genotypes, and time full file reads in fresh processes
+        run: |
+          set -euo pipefail
+          cat > oracle.py <<'PY'
+          import itertools,collections,json
+          from pathlib import Path
+          import numpy as np
+          lines=Path('demo_diploid.vcf').read_text().splitlines()
+          ids=lines[0].split('\t')[9:]
+          rows=[line.split('\t') for line in lines[1:]]
+          assert len(ids)==62 and len(set(ids))==62 and len(rows)==10200
+          Path('labels.json').write_text(json.dumps(ids))
+          def classify(gt,strict):
+              alleles=gt.replace('|','/').split('/')
+              assert len(alleles) in (1,2)
+              if '.' in alleles:
+                  if strict or len(set(alleles))==1:return 3
+                  return 0 if '0' in alleles else 1
+              if len(set(alleles))>1:return 1
+              return 0 if alleles[0]=='0' else 2
+          calls=[]
+          for row in rows:
+              idx=row[8].split(':').index('GT')
+              calls.append([entry.split(':')[idx] for entry in row[9:]])
+          def expected(request,strict,limit):
+              use=set(request)
+              cols=[i for i,name in enumerate(ids)if name in use]
+              names=[ids[i]for i in cols]
+              a,b=np.triu_indices(len(cols),1)
+              counts=np.zeros((len(a),16),dtype=np.int32)
+              lengths=np.zeros(len(a),dtype=np.int32)
+              for row in (calls if limit<0 else calls[:limit]):
+                  gt=np.array([classify(row[i],strict)for i in cols],dtype=np.int32)
+                  known=gt[gt!=3]
+                  mean=np.float32(known.sum()/len(known)) if len(known)else np.float32(0)
+                  left,right=gt[a],gt[b]
+                  valid=(left!=3)&(right!=3)
+                  shifted=gt.astype(np.float32)-mean
+                  product=shifted[a]*shifted[b]
+                  stop=valid&(left!=right)&(product.astype(np.float64)<-0.8)
+                  bins=np.searchsorted(1<<np.arange(1,16),lengths[stop],side='right')
+                  counts[np.flatnonzero(stop),bins]+=1
+                  lengths[stop]=0
+                  lengths+=valid&((left==right)|(product>0))
+              return names,list(itertools.combinations(names,2)),counts
+          print('INPUT raw genotype frequencies',collections.Counter(gt for row in calls for gt in row).most_common(20))
+          for n in [4,62]:
+              names,keys,counts=expected(ids[:n],False,-1)
+              assert names==ids[:n]
+              assert counts.shape==(n*(n-1)//2,16) and counts.dtype==np.int32
+              np.save('reference-%d.npy'%n,counts)
+              print('REFERENCE',n,len(rows),len(keys),counts.size,int(counts.sum()))
+          PY
+          original-env/bin/python -u oracle.py
+          cat > trial.py <<'PY'
+          import sys,json,platform,itertools,time
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+          tag,num=sys.argv[1:]
+          n=int(num)
+          assert Path(sys.prefix).resolve()==Path(tag+'-env').resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          ids=json.loads(Path('labels.json').read_text())[:n]
+          opts={'gts012':True}
+          if n!=62:opts['samples']=ids
+          def hwm():
+              return int(next(l for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmHWM:')).split()[1])
+          initial=hwm()
+          start=time.perf_counter_ns()
+          with VCF('demo.vcf', **opts) as f:
+              out=f.ibd()
+          ms=(time.perf_counter_ns()-start)/1e6
+          peak=hwm()
+          assert list(out)==list(itertools.combinations(ids,2))
+          ref=np.load('reference-%d.npy'%n)
+          values=np.stack(list(out.values()))
+          assert values.dtype==np.int32 and all(v.dtype==np.int32 and v.shape==(16,) for v in out.values())
+          np.testing.assert_array_equal(ref,values)
+          assert values.tobytes()==ref.tobytes()
+          print(json.dumps(dict(ms=ms,peak=peak/1024,initial=initial/1024,py=platform.python_version(),np=np.__version__,bins=values.size)))
+          PY
+          python -u - <<'PY'
+          import json,statistics,subprocess
+          for size in [4,62]:
+              groups={'original':[],'current':[]}
+              for i in range(9):
+                  for tag in list(groups)[::(-1 if i%2 else 1)]:
+                      row=json.loads(subprocess.check_output([tag+'-env/bin/python','trial.py',tag,str(size)],text=True))
+                      if not i:print('ENV',size,tag,row)
+                      else:groups[tag].append(row)
+              for key in ['ms','initial','peak']:
+                  a,b=([row[key] for row in rows] for rows in groups.values())
+                  x,y=map(statistics.median,(a,b))
+                  print('SAMPLES',size,key,a,b)
+                  print('RESULT',size,key,round(x,4),round(y,4),round(x/y,3),'lower',sum(i>j for i,j in zip(a,b)),'of 8')
+              print('MATCH',size,'both versions 9 passes each')
+          PY
+      - name: Run the same cyvcf2 tests in both environments
+        if: success()
+        run: |
+          set -euo pipefail
+          cmp current/cyvcf2/tests/test_reader.py original/cyvcf2/tests/test_reader.py
+          for tag in original current; do
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pytest -q --tb=short
+            )
+          done
+
+  combined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD)" = c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          set -euo pipefail
+          python -u - <<'PY'
+          from pathlib import Path
+          from itertools import combinations
+          import subprocess
+          root='576362004e8f78ebc2083206cfc73c53a7076e9c'
+          candidate='c2d72d2489ebc5711a70ee083b154c5e04295c9d'
+          prs={348:'7aee697db18f811e84ceb16c4289e43f8fe77565',363:'4cf68494274f3f5707d691e21a085df42fc7dce0',364:'d2513f2fadb17fe9ea791f666ae9f36a7839f39d',365:'5f73d7ddfde8ee9401b1a6afe0d22e883af69f3c'}
+          def git(*args,folder='current',patch=None):
+              return subprocess.check_output(['git','-C',folder,*args],input=patch).decode().strip()
+          def tree(*args):
+              return git('rev-parse',*args)
+          changes={}
+          paths=['cyvcf2/cyvcf2.pyx','cyvcf2/tests/test_reader.py']
+          for n,rev in list(prs.items())+[(0,candidate)]:
+              if n:
+                  git('fetch','--no-tags','--no-recurse-submodules','--depth=2','https://github.com/brentp/cyvcf2.git',f'refs/pull/{n}/head')
+                  assert tree('FETCH_HEAD')==rev
+              parent=tree(rev+'^')
+              assert parent==('fb02a2c13f00383b2c7e3633585f3aa76e48a307' if n==348 else root)
+              assert git('diff','--name-only',parent,rev).splitlines()==paths
+              changes[n]=subprocess.check_output(['git','-C','current','diff','--full-index',parent,rev])
+              print('PIN',n,rev,parent)
+          # Each transition applies a diff to the unique tree for the smaller subset.
+          # All 80 edges of the subset lattice must agree before building either wheel.
+          sets={():tree(root+'^{tree}')}
+          edges=0
+          for size in range(1,len(changes)+1):
+              for seq in combinations(changes,size):
+                  outcomes=set()
+                  for tip in seq:
+                      prior=tuple(x for x in seq if x!=tip)
+                      git('read-tree',sets[prior])
+                      git('apply','--cached','--whitespace=nowarn','-',patch=changes[tip])
+                      outcomes.add(git('write-tree'))
+                      edges+=1
+                  assert len(outcomes)==1,(seq,outcomes)
+                  sets[seq]=outcomes.pop()
+          assert len(sets)==32 and edges==80
+          print('ORDER all paths by subset',len(sets),edges,sets[tuple(prs)],sets[tuple(changes)])
+          git('read-tree',candidate)
+          subprocess.run(['cp','-a','current','original'],check=True)
+          for folder,seq in [('current',tuple(changes)),('original',tuple(prs))]:
+              git('restore','--source='+sets[seq],'--staged','--worktree','--',*paths,folder=folder)
+              assert git('write-tree',folder=folder)==sets[seq]
+          git('restore','--source='+sets[tuple(changes)],'--staged','--worktree','--',paths[1],folder='original')
+          for folder in ('original','current'):
+              git('diff','--exit-code',folder=folder)
+              assert git('diff','--cached','--name-only',root,folder=folder).splitlines()==paths
+          assert Path('current',paths[1]).read_bytes()==Path('original',paths[1]).read_bytes()
+          assert git('diff','--name-only',sets[tuple(prs)],sets[tuple(changes)])=='\n'.join(paths)
+          print('ISOLATED tests identical, candidate diff against four upstream changes')
+          print(git('diff',sets[tuple(prs)],sets[tuple(changes)],'--',paths[0]))
+          PY
+          grep -m1 'model name' /proc/cpuinfo
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build baseline and candidate
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+              python -m pytest -q
+            )
+          done
+      - name: Compare both builds to expected sample pairs and counts from edited diploid genotypes
+        run: |
+          set -euo pipefail
+          cat > roundtrip.py <<'PY'
+          import gzip,sys,random,warnings,itertools
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+          tag=sys.argv[1]
+          assert Path(sys.prefix).resolve()==Path(tag+'-env').resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          print('ENV',tag,sys.version.split()[0],np.__version__,mod.__file__)
+          ids=['z','a','m','b']
+          header=('##fileformat=VCFv4.2\n'
+                  '##contig=<ID=1,length=500>\n'
+                  '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+                  '##INFO=<ID=FLAG,Number=0,Type=Flag,Description="Mark">\n'
+                  '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                  '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t'+'\t'.join(ids)+'\n')
+          source=Path(tag+'-seed.vcf')
+          rows=[]
+          calls=[]
+          for k in range(96):
+              line=[]
+              for j in range(4):
+                  a,b=[('0','0'),('1','1'),('0','1'),('1','0')][(k//(j+1)+j)%4]
+                  line.append(a+('|' if (k+j)%2 else '/')+b)
+              rows.append('1\t%d\t.\tA\tC\t.\tPASS\tDP=%d\tGT\t%s'%(k+1,k+1,'\t'.join(line)))
+              if k%3:line[k%4]=line[k%4][:2]+'.'
+              if k%11==0:line[3]='.'+line[3][1]+'.'
+              calls.append(line)
+          source.write_text(header+'\n'.join(rows)+'\n',encoding='ascii')
+          def classify(gt,strict):
+              alleles=gt.replace('|','/').split('/')
+              assert len(alleles) in (1,2)
+              if '.' in alleles:
+                  if strict or len(set(alleles))==1:return 3
+                  return 0 if '0' in alleles else 1
+              if len(set(alleles))>1:return 1
+              return 0 if alleles[0]=='0' else 2
+          def expected(request,strict,limit):
+              use=set(request)
+              cols=[i for i,name in enumerate(ids)if name in use]
+              names=[ids[i]for i in cols]
+              a,b=np.triu_indices(len(cols),1)
+              counts=np.zeros((len(a),16),dtype=np.int32)
+              lengths=np.zeros(len(a),dtype=np.int32)
+              for row in (calls if limit<0 else calls[:limit]):
+                  gt=np.array([classify(row[i],strict)for i in cols],dtype=np.int32)
+                  known=gt[gt!=3]
+                  mean=np.float32(known.sum()/len(known)) if len(known)else np.float32(0)
+                  left,right=gt[a],gt[b]
+                  valid=(left!=3)&(right!=3)
+                  shifted=gt.astype(np.float32)-mean
+                  product=shifted[a]*shifted[b]
+                  stop=valid&(left!=right)&(product.astype(np.float64)<-0.8)
+                  bins=np.searchsorted(1<<np.arange(1,16),lengths[stop],side='right')
+                  counts[np.flatnonzero(stop),bins]+=1
+                  lengths[stop]=0
+                  lengths+=valid&((left==right)|(product>0))
+              return names,list(itertools.combinations(names,2)),counts
+          from cyvcf2 import Writer
+          from itertools import product
+          checks=[]
+          differences=0
+          for via_string,fmt in product([False,True],['vcf','bcf']):
+              output=tag+str(via_string)+'.'+fmt
+              with VCF(str(source)) as proto:
+                  writer=Writer.from_string(output,proto.raw_header,mode='wb' if fmt=='bcf' else 'w') if via_string else Writer(output,proto)
+                  with writer as w:
+                      assert w.samples==ids
+                      for k,row in enumerate(rows):
+                          record=w.variant_from_string(row)
+                          alleles=record.genotype
+                          if k%3:alleles[k%4][1].value=-1
+                          if k%11==0:
+                              alleles[3][0].value=-1
+                              alleles[3][1].value=-1
+                          record.genotype=alleles
+                          if k%2:
+                              del record.INFO['DP']
+                              record.INFO['FLAG']=True
+                              assert dict(record.INFO)=={'FLAG':True}
+                          assert str(record).rstrip('\n').split('\t')[9:]==calls[k]
+                          assert w.write_record(record)==0
+              with VCF(output)as reader:
+                  assert reader.samples==ids
+                  info=[h.info(extra=True) for h in reader.header_iter() if h.type=='INFO']
+                  assert {v['ID']for v in info}=={'DP','FLAG'}
+                  assert all(isinstance(x,str) for d in info for x in [*d,*d.values()])
+                  for k,v in enumerate(reader):
+                      assert v.POS==k+1 and dict(v.INFO)==({'FLAG':True} if k%2 else {'DP':k+1})
+                      assert str(v).rstrip('\n').split('\t')[9:]==calls[k]
+                  assert k+1==len(rows)
+              print('REOPEN',tag,via_string,fmt,len(rows))
+              for req in [ids[::-1],['b','m','z'],['m','a']]:
+                  for limit in [-1,37]:
+                      bins=[]
+                      for strict in (False,True):
+                          names,keys,want=expected(req,strict,limit)
+                          bins.append(want)
+                          for manual in (False,True):
+                              with VCF(output,samples=None if manual else req,strict_gt=strict,gts012=True)as v:
+                                  if manual:v.set_samples(req)
+                                  assert v.samples==names
+                                  got=v.ibd(nmax=limit)
+                                  assert list(got)==keys
+                                  assert [rec.POS for rec in v]==([] if limit<0 else list(range(limit+2,len(rows)+1)))
+                                  vals=np.stack(list(got.values()))
+                                  assert vals.dtype==np.int32 and vals.shape==(len(keys),16)
+                                  np.testing.assert_array_equal(vals,want)
+                                  checks.append(vals.ravel())
+                      differences+=int(not np.array_equal(*bins))
+          assert len(checks)==96 and differences>0
+          result=np.concatenate(checks)
+          assert len(result)==5120 and np.count_nonzero(result)>0
+          np.save(tag+'-readback.npy',result)
+          print('PASS',tag,len(checks),len(result),np.count_nonzero(result),'strict changes',differences,'of 24')
+          PY
+          for tag in original current; do
+            "$tag-env/bin/python" -u roundtrip.py "$tag"
+          done
+          cmp original-readback.npy current-readback.npy
+          echo 'VERIFIED identical histogram arrays for all calls'
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          test "$(git -C current rev-parse HEAD)" = c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          cp current/cyvcf2/tests/test.vcf.gz fixture.vcf.gz
+          grep -m1 'model name' /proc/cpuinfo
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build and run both suites including the revised test
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+              python -m pytest -q
+            )
+          done

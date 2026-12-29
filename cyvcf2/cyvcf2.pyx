@@ -623,30 +623,30 @@ cdef class VCF(HTSFile):
         assert self.gts012
         import itertools
 
-        cdef int i, rl, n_bins = 16
-
-        samples = self.samples
-        sample_to_idx = {s: samples.index(s) for s in samples}
-        sample_pairs = list(itertools.combinations(samples, 2))
-        # values of bins, run_length
-
+        cdef int n_bins = 16
+        cdef int ns = self.n_samples
+        cdef int idx0, idx1
+        cdef Py_ssize_t i
         cdef int n = 0
         cdef float pi
-        cdef int[:] b
         cdef int[:] gts
-        cdef int idx0, idx1
+
+        sample_pairs = list(itertools.combinations(self.samples, 2))
         bins = np.zeros((len(sample_pairs), n_bins), dtype=np.int32)
-        rls = np.zeros(len(sample_pairs), dtype=np.int32)
+        cdef int[:, ::1] counts = bins
+        cdef int[:] rls = np.zeros(len(sample_pairs), dtype=np.int32)
 
         for v in self:
             if n == nmax: break
             n += 1
             gts = v.gt_types
             pi = v.aaf
-            for i, (s0, s1) in enumerate(sample_pairs):
-                b = bins[i, :]
-                idx0, idx1 = sample_to_idx[s0], sample_to_idx[s1]
-                rls[i] = ibd(gts[idx0], gts[idx1], rls[i], pi, &b[0], n_bins)
+            # Match the order of combinations(self.samples, 2).
+            i = 0
+            for idx0 in range(ns):
+                for idx1 in range(idx0 + 1, ns):
+                    rls[i] = ibd(gts[idx0], gts[idx1], rls[i], pi, &counts[i, 0], n_bins)
+                    i += 1
 
         return {sample_pairs[i]: bins[i, :] for i in range(len(sample_pairs))}
 

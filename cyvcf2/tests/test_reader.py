@@ -106,12 +106,15 @@ def test_missing_samples():
     assert len(vcf.samples) == 1
 
 def test_ibd():
-    samples = ['101976-101976', '100920-100920', '100231-100231']
-    vcf = VCF(VCF_PATH, gts012=True, samples=samples)
-    res = vcf.ibd()
-    assert len(res) == 3, (len(res))
-    arr = res[('101976-101976', '100920-100920')]
-    assert len(arr) > 0
+    # In header order, these pairs end runs of lengths (13, 0), (30,) and (45,).
+    samples = ['101877-101877', '101427-101427', '101509-101509']
+    with VCF(VCF_PATH, gts012=True, samples=samples) as vcf:
+        res = vcf.ibd()
+    a, b, c = samples
+    assert list(res) == [(a, b), (a, c), (b, c)]
+    assert res[a, b].tolist() == [1, 0, 0, 1] + [0] * 12
+    assert res[a, c].tolist() == [0] * 4 + [1] + [0] * 11
+    assert res[b, c].tolist() == [0] * 5 + [1] + [0] * 10
 
 def test_relatedness():
     vcf = VCF(VCF_PATH, gts012=True)

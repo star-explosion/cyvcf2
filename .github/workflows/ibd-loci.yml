@@ -1,0 +1,182 @@
+name: Time VCF.ibd with more loci on two published demo files
+on:
+  push:
+    branches: ['verify/ibd-loci-835c20a']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 835c20a7e44c4f3e194328555603a3144466920e
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check public demonstration files and preserve record bytes
+        run: |
+          set -euo pipefail
+          host=https://raw.githubusercontent.com
+          curl -fsSL --retry 3 "$host/xhhuanglab/OutcrossSeq/214c5b7aab056fece99b6ebe02b55c77bbfdc9bd/Diploid-Outcrossing/demo_diploid.vcf" -o demo_diploid.vcf
+          curl -fsSL --retry 3 "$host/laowang1992/easyQTLseq/a9f9c11a2b381809df8910658a30637bc615c8d9/inst/extdata/A07.SNPs.vcf.gz" -o A07.SNPs.vcf.gz
+          test "$(stat -c %s demo_diploid.vcf)" = 15584016
+          test "$(stat -c %s A07.SNPs.vcf.gz)" = 9735291
+          python -u - <<'PY'
+          from pathlib import Path
+          import gzip,re
+          raw=Path('demo_diploid.vcf').read_bytes()
+          assert raw.startswith(b'#CHROM\t')
+          rows=raw.splitlines()[1:]
+          contigs=set()
+          formats=set()
+          for line in rows:
+              fields=line.split(b'\t')
+              assert len(fields)==71
+              contigs.add(fields[0])
+              formats.add(fields[8])
+          assert all(re.fullmatch(rb'[a-zA-Z0-9_.:+-]+',k) for k in contigs)
+          assert all(b'GT' in k.split(b':') for k in formats)
+          header=(b'##fileformat=VCFv4.2\n'+b''.join(b'##contig=<ID='+c+b'>\n'for c in sorted(contigs))
+                  +b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+          Path('demo.vcf').write_bytes(header+raw)
+          assert Path('demo.vcf').read_bytes()[len(header):]==raw
+          with gzip.open('A07.SNPs.vcf.gz','rb')as f:
+              assert next(f).startswith(b'##fileformat=VCF')
+              hdr=next(l for l in f if l.startswith(b'#CHROM'))
+              n=len(hdr.split(b'\t'))-9
+              total=sum(not l.startswith(b'#') for l in f)
+          print('DEMO',len(rows),'sites',len(contigs),'contigs',len(formats),'FORMAT layouts; 62 samples; only VCF metadata prepended')
+          print('A07',total,'sites',n,'samples; source unmodified')
+          assert len(rows)>115 and total>115 and n>=2
+          PY
+      - name: Prepare checkouts and build dependencies
+        run: |
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          test "$(git -C current rev-parse HEAD)" = 835c20a7e44c4f3e194328555603a3144466920e
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          cp current/cyvcf2/tests/test.vcf.gz fixture.vcf.gz
+          grep -m1 'model name' /proc/cpuinfo
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build baseline and candidate
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          for tag in original current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+            )
+          done
+      - name: Verify every bin and compare elapsed times
+        run: |
+          set -euo pipefail
+          cat > read.py <<'PY'
+          import itertools,sys,time,json,statistics,platform
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+          tag,action=sys.argv[1:]
+          assert Path(sys.prefix).resolve()==Path(tag+'-env').resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          cases=[]
+          for path in ('demo.vcf','A07.SNPs.vcf.gz'):
+              with VCF(path,gts012=True)as f:
+                  labels=f.samples
+                  avail=sum(1 for v in itertools.islice(f,4097))
+              assert avail>115
+              for k in ([4,16,32,62] if path=='demo.vcf'else [len(labels)]):
+                  assert 2<=k<=62
+                  ids=labels[:k]
+                  opts={'gts012':True}
+                  if k!=len(labels):opts['samples']=ids
+                  for n in (115,min(4096,avail)):
+                      cases.append((path,ids,n,opts))
+          def call(path,opts,n):
+              with VCF(path,**opts) as f:
+                  return f.ibd(nmax=n)
+          if action=='check':
+              print('ENVIRONMENT',tag,platform.python_version(),np.__version__)
+              for path,ids,n,opts in cases:
+                  size=len(ids)
+                  a,b=np.triu_indices(size,1)
+                  counts=np.zeros((len(a),16),np.int32)
+                  rows=np.arange(len(a))
+                  rl=np.zeros(len(a),np.int32)
+                  with VCF(path,**opts) as f:
+                      assert ids==f.samples
+                      used=0
+                      for v in itertools.islice(f,n):
+                          gt=v.gt_types
+                          assert gt.shape==(size,)
+                          x,y=gt[a],gt[b]
+                          mask=(x!=3)&(y!=3)
+                          delta=gt.astype(np.float32)-np.float32(v.aaf*2)
+                          prod=delta[a]*delta[b]
+                          cut=mask&(x!=y)&(prod < np.float32(-0.8))
+                          cols=np.floor(np.log2(np.maximum(1,rl[cut]))).astype(int)
+                          counts[rows[cut],cols]+=1
+                          rl[cut]=0
+                          rl+=mask&((x==y)|(prod>0))
+                          used+=1
+                      assert used==n
+                      next(f,None)
+                      tail=[(v.CHROM,v.POS)for v in itertools.islice(f,3)]
+                  with VCF(path,**opts) as f:
+                      ans=f.ibd(nmax=n)
+                      assert list(ans)==list(itertools.combinations(ids,2))
+                      assert tail==[(v.CHROM,v.POS)for v in itertools.islice(f,3)]
+                      bins=np.stack(list(ans.values()))
+                      assert bins.dtype==np.int32 and bins.shape==(len(a),16)
+                      np.testing.assert_array_equal(bins,counts)
+                      out=Path(f'{path}.{size}.{n}.counts')
+                      if tag=='original':out.write_bytes(bins.tobytes())
+                      else:assert out.read_bytes()==bins.tobytes()
+                      print('MATCH',tag,path,'samples',size,'loci',n,'pairs',len(a),'bins',bins.size,'increments',int(bins.sum()))
+          else:
+              output={}
+              for path,ids,n,opts in cases:
+                  k=len(ids)
+                  reps=4 if n<=115 else 1
+                  start=time.perf_counter_ns()
+                  for i in range(reps):
+                      call(path,opts,n)
+                  output[f'{path} samples={k} nmax={n}']=(time.perf_counter_ns()-start)*1e-6/reps
+              print(json.dumps(output))
+          PY
+          for tag in original current; do
+            "$tag-env/bin/python" -u read.py "$tag" check
+          done
+          python -u - <<'PY'
+          import subprocess as sp, json, statistics
+          timings={'original':[],'current':[]}
+          for i in range(9):
+              for tag in list(timings)[::(-1 if i%2 else 1)]:
+                  sample=json.loads(sp.check_output([tag+'-env/bin/python','read.py',tag,'time'],text=True))
+                  if i:timings[tag].append(sample)
+          for label in timings['original'][0]:
+              a,b=([row[label]for row in group]for group in timings.values())
+              x,y=map(statistics.median,(a,b))
+              print('RAW',label,'ms',[[round(t,4)for t in row]for row in (a,b)])
+              print('RESULT',label,'median ms',round(x,4),round(y,4),'ratio',round(x/y,3),'wins',sum(s>t for s,t in zip(a,b)),'of 8')
+          PY

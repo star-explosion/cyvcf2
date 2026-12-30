@@ -1,0 +1,257 @@
+name: Check VCF.ibd pair order, result views, time and process memory
+on:
+  push:
+    branches: ['verify/ibd-pair-keys-3669cba']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        python: ['3.12']
+    env:
+      PYTHONHASHSEED: '477'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3669cbad219ff1693075290fb36545c2322e52a8
+          fetch-depth: 2
+          path: current
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          fetch-depth: 2
+          path: indexed
+          persist-credentials: false
+          submodules: recursive
+      - name: Prepare checkouts and build dependencies
+        run: |
+          set -euo pipefail
+          test "$(git -C current rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C current/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          git -C current diff --check HEAD^ HEAD
+          git -C current diff --stat HEAD^ HEAD
+          test "$(git -C current rev-parse HEAD)" = 3669cbad219ff1693075290fb36545c2322e52a8
+          git -C current log -2 --format=%H
+          git -C indexed log -2 --format=%H
+          test "$(git -C indexed rev-parse HEAD)" = c2d72d2489ebc5711a70ee083b154c5e04295c9d
+          test "$(git -C indexed rev-parse HEAD^)" = 576362004e8f78ebc2083206cfc73c53a7076e9c
+          test "$(git -C indexed/htslib rev-parse HEAD)" = 8f7231035d0409d525767c66d9f49f1f967ee1df
+          cmp indexed/cyvcf2/tests/test_reader.py current/cyvcf2/tests/test_reader.py
+          cp -a current original
+          git -C current show HEAD^:cyvcf2/cyvcf2.pyx > original/cyvcf2/cyvcf2.pyx
+          cp current/cyvcf2/tests/test.vcf.gz fixture.vcf.gz
+          lscpu
+          src=/etc/apt/sources.list.d/ubuntu.sources
+          if ! test -s "$src"; then src=/etc/apt/sources.list; fi
+          args=(-o "Dir::Etc::sourcelist=$src" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          sudo apt-get "${args[@]}" update -qq
+          sudo apt-get "${args[@]}" install -y --no-install-recommends cmake ninja-build libcurl4-openssl-dev zlib1g-dev libssl-dev liblzma-dev libbz2-dev libdeflate-dev
+      - name: Build and run all three suites including the revised test
+        env:
+          CYVCF2_HTSLIB_CONFIGURE_OPTIONS: --enable-libcurl --enable-s3 --enable-lzma --enable-bz2 --with-libdeflate
+        run: |
+          set -euo pipefail
+          for tag in original indexed current; do
+            python -m venv "$tag-env"
+            (
+              source "$tag-env/bin/activate"
+              cd "$tag"
+              python -m pip install -q -U pip
+              python -m pip install -q pytest pytest-cov
+              python -m pip install -q -e .
+              python -c 'import cyvcf2.cyvcf2 as m,sys,numpy;print("ENV",sys.version.split()[0],numpy.__version__,m.__file__)'
+              python -m pytest -q
+            )
+          done
+      - name: Check against vectorized reference and time full reads
+        run: |
+          set -euo pipefail
+          cat > trial.py <<'PY'
+          import sys, time, statistics, itertools, json, platform
+          from pathlib import Path
+          import numpy as np
+          import cyvcf2.cyvcf2 as mod
+          from cyvcf2 import VCF
+
+          tag, action = sys.argv[1:]
+          assert Path(sys.prefix).resolve() == Path(tag+"-env").resolve()
+          assert Path(mod.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), mod.__file__
+          path = "fixture.vcf.gz"
+          with VCF(path) as f:
+              names = f.samples
+          assert len(names) == 189
+          def options(k):
+              chosen = names[::max(1, len(names)//k)][:k]
+              return dict(gts012=True, samples=chosen[::-1] if k<189 else None)
+
+          def reference(opts, limit):
+              with VCF(path, **opts) as f:
+                  ids = f.samples
+                  if "samples" in opts: assert ids == (opts["samples"][::-1] if opts["samples"] else names), (ids[:5], opts["samples"][:5] if opts["samples"] else None)
+                  x, y = np.triu_indices(len(ids), 1)
+                  row = np.arange(len(x))
+                  bins = np.zeros((len(x), 16), dtype=np.int32)
+                  run = np.zeros(len(x), dtype=np.int32)
+                  for site, v in enumerate(f):
+                      if site==limit:
+                          break
+                      gt = v.gt_types
+                      a, b = gt[x], gt[y]
+                      mask = (a!=3) & (b!=3)
+                      centered = gt.astype(np.float32) - np.float32(2 * v.aaf)
+                      prod = centered[x] * centered[y]
+                      cut = mask & (a!=b) & (prod < -0.8)
+                      idx = np.floor(np.log2(np.maximum(1, run[cut]))).astype(int)
+                      bins[row[cut], idx] += 1
+                      run[cut] = 0
+                      run += mask & ((a==b) | (prod>0))
+                  tail = [(v.CHROM,v.POS) for v in f]
+              return list(itertools.combinations(ids,2)), bins, tail
+
+          if action=="verify":
+              print("ENV",tag,platform.python_version(),np.__version__,mod.__file__)
+              n=0
+              for k in (1,2,4,9,12,20,48,95,189):
+                  for lazy, strict, limit in [(False,False,-1),(True,True,17),(True,False,0),(False,True,114),(False,False,1),(False,False,10)]:
+                      opts = dict(options(k), strict_gt=strict, lazy=lazy)
+                      pairs, expected, tail = reference(opts,limit)
+                      with VCF(path, **opts) as g:
+                          obs = g.ibd(nmax=limit)
+                          assert list(obs)==pairs and [(v.CHROM,v.POS) for v in g]==tail
+                      if pairs:
+                          values = np.stack(list(obs.values()))
+                          assert values.dtype==np.int32
+                          np.testing.assert_array_equal(values,expected)
+                      n+=len(pairs)
+                  print("MATCH",tag,k,len(pairs),int(expected.sum()))
+              print("CHECKED",tag,54,n,n*16)
+              path = "fixture.vcf.gz"
+              import warnings
+              abc=['101877-101877', '101427-101427', '101509-101509']
+              a,b,c=abc
+              checks=[]
+              for sel in [[c,a,c,b,a], [a,a], [], [c,'NOT_A_SAMPLE',a,b,b], '^'+','.join(ch for ch in names if ch not in abc)]:
+                  for manual in [True,False]:
+                      for limit in (0,1,17,-1):
+                          with warnings.catch_warnings(record=True) as ws:
+                              warnings.simplefilter('always')
+                              with VCF(path,gts012=True,samples=None if manual else sel)as f:
+                                  if manual:f.set_samples(sel)
+                                  labels=f.samples
+                                  expected=abc if isinstance(sel,str) else [u for u in abc if u in sel]
+                                  assert labels==expected,(labels,expected)
+                                  exc=None
+                                  try:
+                                      out=f.ibd(nmax=limit)
+                                  except ValueError as err:
+                                      if labels:raise
+                                      out={}
+                                      exc=[type(err).__name__,str(err)]
+                                  remain=[(v.CHROM,v.POS)for v in f]
+                              assert list(out)==list(itertools.combinations(labels,2))
+                              values=[v.tolist() for v in out.values()]
+                              if out:
+                                  pairs,want,tail=reference(dict(gts012=True,samples=labels),limit)
+                                  assert list(out)==pairs and remain==tail
+                                  rows=list(out.values())
+                                  np.testing.assert_array_equal(np.stack(rows),want)
+                                  owner=rows[0].base
+                                  assert owner.shape==(3,16)
+                                  for k,row in enumerate(rows):
+                                      assert row.base is owner and row.shape==(16,) and row.strides==(4,)
+                                      assert row.flags.writeable and row.dtype==np.int32
+                                      row[9]+=11
+                                      assert owner[k,9]==want[k,9]+11
+                                      row[9]-=11
+                                  np.testing.assert_array_equal(owner,want)
+                              checks.append([labels,limit,values,remain,exc,[str(w.message)for w in ws]])
+              print('EDGE',tag,len(checks),checks[3][:3],checks[19][4])
+              Path('edge-'+tag+'.json').write_text(json.dumps(checks))
+              for filename in ['test.snpeff.bcf','multi-contig.bcf']:
+                  path=str(Path('current/cyvcf2/tests')/filename)
+                  with VCF(path,gts012=True)as reader:
+                      n_samples=len(reader.samples)
+                      nsites=sum(1 for v in reader)
+                  print('BCF',tag,filename,n_samples,nsites)
+                  if n_samples>=2:
+                      for limit in (0,1,-1):
+                          opts={'gts012':True}
+                          pairs,expected,tail=reference(opts,limit)
+                          with VCF(path,**opts)as f:
+                              out=f.ibd(nmax=limit)
+                              assert list(out)==pairs and [(z.CHROM,z.POS) for z in f]==tail
+                              actual=np.stack(list(out.values()))
+                              assert actual.dtype==np.int32
+                              np.testing.assert_array_equal(expected,actual)
+                          print('BINARY',tag,filename,limit,actual.size,int(actual.sum()))
+          elif action.startswith("scale"):
+              import resource
+              size=int(action[5:])
+              labels=['s'+str(i) for i in range(size)]
+              path=f'scale{size}.vcf'
+              started=time.perf_counter_ns()
+              with VCF(path,gts012=True) as f:
+                  out=f.ibd()
+              elapsed=(time.perf_counter_ns()-started)*1.e-6
+              peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+              assert len(out)==size*(size-1)//2
+              assert all(p==q for p,q in zip(out,itertools.combinations(labels,2)))
+              matrix=next(iter(out.values())).base
+              assert matrix.shape==(len(out),16) and matrix.dtype==np.int32
+              assert int(matrix.sum())==(size//2)*(size//2)
+              assert matrix[:,0].sum()==matrix.sum()
+              print(json.dumps([elapsed,peak,len(out),int(matrix.sum())]))
+          else:
+              import timeit
+              cases=[(2,-1,8),(12,-1,6),(48,-1,3),(189,0,3),(189,1,3),(189,10,2),(189,-1,1)]
+              timings=[]
+              for k,limit,ncall in cases:
+                  opts=options(k)
+                  stmt="with VCF(path,**opts) as f: f.ibd(nmax=limit)"
+                  seconds=timeit.timeit(stmt,globals=globals(),number=ncall)
+                  timings.append(1000*seconds/ncall)
+              print(json.dumps(timings))
+          PY
+          for tag in original indexed current; do
+            "$tag-env/bin/python" trial.py "$tag" verify
+          done
+          cmp edge-original.json edge-current.json
+          cmp edge-original.json edge-indexed.json
+          python -u - <<'PY'
+          from pathlib import Path
+          import subprocess,json,statistics,itertools
+          tags=['original','indexed','current']
+          for size in (512,1024):
+              h='##fileformat=VCFv4.2\n##contig=<ID=1>\n##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+              h+='#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t'+'\t'.join('s'+str(k) for k in range(size))+'\n'
+              h+='1\t1\t.\tA\tG\t.\tPASS\t.\tGT\t'+'\t'.join(['0/0','1/1']*(size//2))+'\n'
+              Path(f'scale{size}.vcf').write_text(h)
+          orders=list(itertools.permutations(tags))
+          print('ORDER',tags)
+          for action in ['timing','scale512','scale1024']:
+              times={t:[]for t in tags}
+              for i in range(-1,12 if action=='timing'else 6):
+                  for tag in orders[i%6]:
+                      vals=json.loads(subprocess.check_output([tag+"-env/bin/python","trial.py",tag,action],text=True))
+                      if i>=0:times[tag].append(vals)
+              cases=[(2,-1),(12,-1),(48,-1),(189,0),(189,1),(189,10),(189,-1)] if action=='timing' else [('ms',1),('rss_KiB',1)]
+              for idx,(k,n) in enumerate(cases):
+                  cols=[[row[idx]for row in times[tag]]for tag in tags]
+                  a,b,c=map(statistics.median,cols)
+                  print('SAMPLES',action,k,n,cols)
+                  print('RESULT',action,k,n,[round(t,4)for t in (a,b,c)],'x vs parent',round(a/c,3),'vs indexed %',round(100*(1-c/b),2),'wins',sum(x>z for x,z in zip(cols[0],cols[2])),sum(y>z for y,z in zip(cols[1],cols[2])))
+          PY
+          git -C current diff --exit-code HEAD -- cyvcf2/cyvcf2.pyx cyvcf2/tests/test_reader.py
+          git -C indexed diff --exit-code HEAD -- cyvcf2/cyvcf2.pyx cyvcf2/tests/test_reader.py
+          git -C original diff --exit-code HEAD^ -- cyvcf2/cyvcf2.pyx

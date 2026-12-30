@@ -98,7 +98,10 @@ jobs:
           def reference(opts, limit):
               with VCF(path, **opts) as f:
                   ids = f.samples
-                  if "samples" in opts: assert ids == (opts["samples"][::-1] if opts["samples"] else names), (ids[:5], opts["samples"][:5] if opts["samples"] else None)
+                  if "samples" in opts:
+                      selected = set(names if opts["samples"] is None else opts["samples"])
+                      expected_names = [name for name in names if name in selected]
+                      assert ids == expected_names, (ids[:5], expected_names[:5])
                   x, y = np.triu_indices(len(ids), 1)
                   row = np.arange(len(x))
                   bins = np.zeros((len(x), 16), dtype=np.int32)
